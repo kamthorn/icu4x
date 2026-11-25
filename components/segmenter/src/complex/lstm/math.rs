@@ -87,4 +87,11 @@ mod tests {
             assert!((f64::from(t) - x64.tanh()).abs() < 1e-6, "tanh({x})");
         }
     }
+
+    #[test]
+    fn nan_propagates() {
+        assert!(exp(f32::NAN).is_nan());
+        assert!(sigmoid(f32::NAN).is_nan());
+        assert!(tanh(f32::NAN).is_nan());
+    }
 }
