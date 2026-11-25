@@ -221,17 +221,19 @@ impl<'data> LstmSegmenter<'data> {
 
 #[derive(Debug)]
 struct BiesIterator<'data> {
-    embedding: MatrixZero<'data, 2>,
-    fw_w: MatrixZero<'data, 3>,
+    /// `b + W·x` of the forward LSTM for each distinct input id, shape `(ids, 4, hunits)`.
+    fw_xw: MatrixOwned<3>,
     fw_u: MatrixZero<'data, 3>,
-    fw_b: MatrixZero<'data, 2>,
     timew_fw: MatrixZero<'data, 2>,
     timew_bw: MatrixZero<'data, 2>,
     time_b: MatrixZero<'data, 1>,
+    /// For each position, the index of its id in the distinct ids (the first index of `fw_xw`).
     input_seq: core::iter::Enumerate<alloc::vec::IntoIter<u16>>,
     h_bw: MatrixOwned<2>,
     curr_fw: MatrixOwned<1>,
     c_fw: MatrixOwned<1>,
+    /// Gate values of the current step, shape `(4, hunits)`.
+    gates: MatrixOwned<2>,
 }
 
 impl<'data> BiesIterator<'data> {
@@ -255,33 +257,54 @@ impl<'data> BiesIterator<'data> {
     ) -> Self {
         let hunits = fw_u.dim().1;
 
+        // `W·x` only depends on the id, so it is computed once for every distinct id of
+        // the input. `slots` maps each position to the index of its id in `ids`.
+        let mut slot_of_id = alloc::vec![u16::MAX; embedding.dim().0];
+        let mut ids = Vec::new();
+        let slots: Vec<u16> = input_seq
+            .iter()
+            .map(|&id| match slot_of_id.get_mut(id as usize) {
+                Some(slot) if *slot == u16::MAX => {
+                    *slot = ids.len() as u16;
+                    ids.push(id);
+                    *slot
+                }
+                Some(slot) => *slot,
+                None => {
+                    debug_assert!(false, "id is at most dict.len()");
+                    0
+                }
+            })
+            .collect();
+
+        let mut gates = MatrixOwned::<2>::new_zero([4, hunits]);
+
         // Backward LSTM
+        let bw_xw = input_weights(embedding, bw_w, bw_b, &ids);
         let mut c_bw = MatrixOwned::<1>::new_zero([hunits]);
-        let mut h_bw = MatrixOwned::<2>::new_zero([input_seq.len(), hunits]);
-        for (i, &g_id) in input_seq.iter().enumerate().rev() {
-            if i + 1 < input_seq.len() {
+        let mut h_bw = MatrixOwned::<2>::new_zero([slots.len(), hunits]);
+        for (i, &slot) in slots.iter().enumerate().rev() {
+            if i + 1 < slots.len() {
                 h_bw.as_mut().copy_submatrix::<1>(i + 1, i);
             }
             #[expect(clippy::unwrap_used)]
             compute_hc(
-                embedding.submatrix::<1>(g_id as usize).unwrap(), /* shape (dict.len() + 1, hunit), g_id is at most dict.len() */
-                h_bw.submatrix_mut(i).unwrap(),                   // shape (input_seq.len(), hunits)
+                bw_xw.submatrix::<2>(slot as usize).unwrap(), // shape (ids.len(), 4, hunits), slot < ids.len()
+                h_bw.submatrix_mut(i).unwrap(),               // shape (input_seq.len(), hunits)
                 c_bw.as_mut(),
-                bw_w,
                 bw_u,
-                bw_b,
+                gates.as_mut(),
             );
         }
 
         Self {
-            input_seq: input_seq.into_iter().enumerate(),
+            fw_xw: input_weights(embedding, fw_w, fw_b, &ids),
+            fw_u,
+            input_seq: slots.into_iter().enumerate(),
             h_bw,
             c_fw: MatrixOwned::<1>::new_zero([hunits]),
             curr_fw: MatrixOwned::<1>::new_zero([hunits]),
-            embedding,
-            fw_w,
-            fw_u,
-            fw_b,
+            gates,
             timew_fw,
             timew_bw,
             time_b,
@@ -293,16 +316,15 @@ impl Iterator for BiesIterator<'_> {
     type Item = bool;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (i, g_id) = self.input_seq.next()?;
+        let (i, slot) = self.input_seq.next()?;
 
         #[expect(clippy::unwrap_used)]
         compute_hc(
-            self.embedding.submatrix::<1>(g_id as usize).unwrap(), // shape (dict.len() + 1, hunit), g_id is at most dict.len()
+            self.fw_xw.submatrix::<2>(slot as usize).unwrap(), // shape (ids.len(), 4, hunits), slot < ids.len()
             self.curr_fw.as_mut(),
             self.c_fw.as_mut(),
-            self.fw_w,
             self.fw_u,
-            self.fw_b,
+            self.gates.as_mut(),
         );
 
         #[expect(clippy::unwrap_used)] // shape (input_seq.len(), hunits)
@@ -323,48 +345,72 @@ impl Iterator for BiesIterator<'_> {
     }
 }
 
-/// `compute_hc1` implemens the evaluation of one LSTM layer.
+/// Computes `b + W·x` for the embedding of each id in `ids`; the result has shape
+/// `(ids.len(), 4, hunits)`.
+fn input_weights(
+    embedding: MatrixZero<'_, 2>,
+    w: MatrixZero<'_, 3>,
+    b: MatrixZero<'_, 2>,
+    ids: &[u16],
+) -> MatrixOwned<3> {
+    let (four, hunits) = b.dim();
+    #[cfg(debug_assertions)]
+    w.debug_assert_dims([four, hunits, embedding.dim().1]);
+    let mut xw = MatrixOwned::<3>::new_zero([ids.len(), four, hunits]);
+    for (slot, &id) in ids.iter().enumerate() {
+        let (Some(mut s), Some(x)) = (
+            xw.submatrix_mut::<2>(slot),
+            embedding.submatrix::<1>(id as usize),
+        ) else {
+            debug_assert!(false, "slot < ids.len() and id is at most dict.len()");
+            continue;
+        };
+        #[expect(clippy::unwrap_used)] // both shape (4, hunits)
+        s.add(b).unwrap();
+        s.add_dot_3d_2(x, w);
+    }
+    xw
+}
+
+/// `compute_hc` implements the evaluation of one LSTM layer. `xw` is `b + W·x` for the
+/// input of this step, and `s` is scratch space for the gate values.
 fn compute_hc<'a>(
-    x_t: MatrixZero<'a, 1>,
+    xw: MatrixBorrowed<'a, 2>,
     mut h_tm1: MatrixBorrowedMut<'a, 1>,
     mut c_tm1: MatrixBorrowedMut<'a, 1>,
-    w: MatrixZero<'a, 3>,
     u: MatrixZero<'a, 3>,
-    b: MatrixZero<'a, 2>,
+    mut s: MatrixBorrowedMut<'a, 2>,
 ) {
     #[cfg(debug_assertions)]
     {
         let hunits = h_tm1.dim();
-        let embedd_dim = x_t.dim();
         c_tm1.as_borrowed().debug_assert_dims([hunits]);
-        w.debug_assert_dims([4, hunits, embedd_dim]);
+        xw.debug_assert_dims([4, hunits]);
         u.debug_assert_dims([4, hunits, hunits]);
-        b.debug_assert_dims([4, hunits]);
     }
 
-    let mut s_t = b.to_owned();
-
-    s_t.as_mut().add_dot_3d_2(x_t, w);
-    s_t.as_mut().add_dot_3d_1(h_tm1.as_borrowed(), u);
+    s.copy_from(xw);
+    s.add_dot_3d_1(h_tm1.as_borrowed(), u);
 
     #[expect(clippy::unwrap_used)] // first dimension is 4
-    s_t.submatrix_mut::<1>(0).unwrap().sigmoid_transform();
+    s.submatrix_mut::<1>(0).unwrap().sigmoid_transform();
     #[expect(clippy::unwrap_used)] // first dimension is 4
-    s_t.submatrix_mut::<1>(1).unwrap().sigmoid_transform();
+    s.submatrix_mut::<1>(1).unwrap().sigmoid_transform();
     #[expect(clippy::unwrap_used)] // first dimension is 4
-    s_t.submatrix_mut::<1>(2).unwrap().tanh_transform();
+    s.submatrix_mut::<1>(2).unwrap().tanh_transform();
     #[expect(clippy::unwrap_used)] // first dimension is 4
-    s_t.submatrix_mut::<1>(3).unwrap().sigmoid_transform();
+    s.submatrix_mut::<1>(3).unwrap().sigmoid_transform();
 
+    let s = s.as_borrowed();
     #[expect(clippy::unwrap_used)] // first dimension is 4
     c_tm1.convolve(
-        s_t.as_borrowed().submatrix(0).unwrap(),
-        s_t.as_borrowed().submatrix(2).unwrap(),
-        s_t.as_borrowed().submatrix(1).unwrap(),
+        s.submatrix(0).unwrap(),
+        s.submatrix(2).unwrap(),
+        s.submatrix(1).unwrap(),
     );
 
     #[expect(clippy::unwrap_used)] // first dimension is 4
-    h_tm1.mul_tanh(s_t.as_borrowed().submatrix(3).unwrap(), c_tm1.as_borrowed());
+    h_tm1.mul_tanh(s.submatrix(3).unwrap(), c_tm1.as_borrowed());
 }
 
 #[cfg(test)]

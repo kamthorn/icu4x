@@ -170,6 +170,29 @@ impl<const D: usize> MatrixBorrowedMut<'_, D> {
         self.data
     }
 
+    /// A mutable version of [`MatrixBorrowed::submatrix`].
+    #[inline]
+    pub(super) fn submatrix_mut<const M: usize>(
+        &mut self,
+        index: usize,
+    ) -> Option<MatrixBorrowedMut<'_, M>> {
+        // This assertion is based on const generics; it should always succeed and be elided.
+        assert_eq!(M, D - 1);
+        let (range, dims) = self.as_borrowed().submatrix_range(index);
+        let data = self.data.get_mut(range)?;
+        Some(MatrixBorrowedMut { data, dims })
+    }
+
+    /// Overwrites this matrix with `other`, which must have the same dimensions.
+    pub(super) fn copy_from(&mut self, other: MatrixBorrowed<'_, D>) {
+        debug_assert_eq!(self.dims, other.dims);
+        if self.data.len() == other.data.len() {
+            self.data.copy_from_slice(other.data);
+        } else {
+            debug_assert!(false, "LSTM matrices not the correct dimensions");
+        }
+    }
+
     pub(super) fn copy_submatrix<const M: usize>(&mut self, from: usize, to: usize) {
         let (range_from, _) = self.as_borrowed().submatrix_range::<M>(from);
         let (range_to, _) = self.as_borrowed().submatrix_range::<M>(to);
@@ -417,14 +440,6 @@ impl<'a> From<&'a crate::provider::LstmMatrix3<'a>> for MatrixZero<'a, 3> {
 }
 
 impl<'a, const D: usize> MatrixZero<'a, D> {
-    #[expect(clippy::wrong_self_convention)] // same convention as slice::to_vec
-    pub(super) fn to_owned(&self) -> MatrixOwned<D> {
-        MatrixOwned {
-            data: self.data.iter().collect(),
-            dims: self.dims,
-        }
-    }
-
     pub(super) fn as_slice(&self) -> &ZeroSlice<f32> {
         self.data
     }
